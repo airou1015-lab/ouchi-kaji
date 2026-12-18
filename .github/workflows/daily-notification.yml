@@ -2,6 +2,11 @@ name: Daily Notification
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '7 * * * *'
+    - cron: '22 * * * *'
+    - cron: '37 * * * *'
+    - cron: '52 * * * *'
 
 permissions:
   contents: read
@@ -10,14 +15,178 @@ permissions:
 jobs:
   notification:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
       - name: Google Cloud Authentication
+        id: auth
         uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: projects/470926741616/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: ouchi-kaji-notifier@ouchi-kaji.iam.gserviceaccount.com
           token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/datastore,https://www.googleapis.com/auth/firebase.messaging
+          create_credentials_file: false
+          export_environment_variables: false
 
-      - name: Authentication Test
-        run: echo "Authentication successful"
+      - name: Send notification
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          from datetime import datetime, timedelta, timezone, date
+          from urllib.parse import urlencode, quote
+          from collections import Counter
+
+          PROJECT = 'ouchi-kaji'
+          BASE = f'https://firestore.googleapis.com/v1/projects/{PROJECT}/databases/(default)/documents/'
+          FCM = f'https://fcm.googleapis.com/v1/projects/{PROJECT}/messages:send'
+          LINK = 'https://airou1015-lab.github.io/ouchi-kaji/'
+          JST = timezone(timedelta(hours=9))
+          TEST = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          TOKEN = os.environ['ACCESS_TOKEN']
+
+          def request(url, payload=None, missing_ok=False):
+              body = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(url, data=body, headers={
+                  'Authorization': 'Bearer ' + TOKEN,
+                  'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  if missing_ok and exc.code == 404:
+                      return {}
+                  raise RuntimeError(f'Google API HTTP {exc.code}') from None
+              except urllib.error.URLError:
+                  raise RuntimeError('Google API connection failed') from None
+
+          def fields(doc):
+              return {key: next(iter(value.values()), None)
+                      for key, value in doc.get('fields', {}).items()}
+
+          def docs(path):
+              cursor = ''
+              rows = []
+              while True:
+                  params = {'pageSize': 100}
+                  if cursor:
+                      params['pageToken'] = cursor
+                  data = request(BASE + path + '?' + urlencode(params), missing_ok=True)
+                  for d in data.get('documents', []):
+                      rows.append((d['name'].rsplit('/', 1)[-1], fields(d)))
+                  cursor = data.get('nextPageToken')
+                  if not cursor:
+                      return rows
+
+          def scheduled_slot(now, minute):
+              slot = now.replace(minute=minute, second=0, microsecond=0)
+              if slot > now:
+                  slot -= timedelta(hours=1)
+              return slot
+
+          def due_at(slot, setting):
+              try:
+                  h, m = map(int, setting.split(':'))
+                  due = slot.replace(hour=h, minute=m)
+              except (AttributeError, TypeError, ValueError):
+                  due = slot.replace(hour=8, minute=0)
+              if due > slot:
+                  due -= timedelta(days=1)
+              return due if slot - due < timedelta(minutes=15) else None
+
+          def select_tasks(tasks, who, day, private, name_counts):
+              today, overdue = [], []
+              for t in tasks:
+                  target = t.get('notify', '全員')
+                  if target == '通知なし' or t.get('paused'):
+                      continue
+                  if target != '全員' and (target != who or name_counts[who] != 1):
+                      continue
+                  try:
+                      planned = date.fromisoformat(t.get('next', ''))
+                  except (ValueError, TypeError):
+                      continue
+                  label = str(t.get('name') or '家事')[:35]
+                  if planned == day:
+                      today.append(label)
+                  elif planned < day and day.weekday() == 6:
+                      overdue.append(label)
+              return today, overdue
+
+          def summary(today, overdue):
+              parts = []
+              for label, names in [('今日の家事', today), ('期限超過', overdue)]:
+                  if names:
+                      extra = f' 他{len(names)-3}件' if len(names)>3 else ''
+                      parts.append(f'{label} {len(names)}件：' + '、'.join(names[:3]) + extra)
+              return '\n'.join(parts)
+
+          def send(token, body, tag):
+              request(FCM, {'message': {
+                  'token': token,
+                  'notification': {'title': 'おうち家事管理', 'body': body},
+                  'webpush': {
+                      'headers': {'TTL': '3600'},
+                      'notification': {'tag': tag},
+                      'fcm_options': {'link': LINK}
+                  }
+              }})
+
+          def main():
+              if not TEST and os.environ.get('GITHUB_RUN_ATTEMPT', '1') != '1':
+                  print('Scheduled rerun skipped.')
+                  return
+              slot = datetime.now(JST)
+              if not TEST:
+                  slot = scheduled_slot(slot, int(os.environ['SCHEDULE'].split()[0]))
+
+              profiles = docs('shared/members/profiles')
+              names = Counter(p.get('name', '') for _, p in profiles)
+              users = []
+              owners = {}
+              for uid, profile in profiles:
+                  root = 'users/' + quote(uid, safe='') + '/'
+                  tokens = set(d.get('token') for _, d in docs(root+'devices')
+                               if isinstance(d.get('token'), str) and d['token'])
+                  for token in tokens:
+                      owners.setdefault(token, set()).add(uid)
+                  users.append((uid, profile.get('name', ''), root, tokens))
+              shared = [] if TEST else [t for _, t in docs('shared/data/tasks')]
+              sent = failed = 0
+              for uid, who, root, tokens in users:
+                  if not tokens:
+                      continue
+                  if TEST:
+                      body = '自動通知の接続テストです。正常に届きました。'
+                      tag = 'ouchi-test'
+                  else:
+                      settings = dict(docs(root+'settings')).get('main', {})
+                      due = due_at(slot, settings.get('morning', '08:00'))
+                      if due is None:
+                          continue
+                      own = [t for _, t in docs(root+'tasks')]
+                      a, b = select_tasks(shared, who, due.date(), False, names)
+                      c, d = select_tasks(own, who, due.date(), True, names)
+                      body = summary(a+c, b+d)
+                      tag = 'ouchi-' + due.date().isoformat()
+                      if not body:
+                          continue
+                  for token in tokens:
+                      if len(owners[token]) != 1:
+                          print('Skipped ambiguous device registration.')
+                          continue
+                      try:
+                          send(token, body, tag)
+                          sent += 1
+                      except RuntimeError as exc:
+                          failed += 1
+                          print(str(exc))
+              print(f'Notifications accepted: {sent}; failed: {failed}')
+              if failed or (TEST and not sent):
+                  raise SystemExit(1)
+
+          if __name__ == '__main__':
+              main()
+          PY
