@@ -2,11 +2,23 @@ name: Daily Notification
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'connection = 接続テスト / today = 今日の家事で通知先テスト'
+        type: choice
+        options:
+          - today
+          - connection
+        default: today
+      task_name:
+        description: 'today のテスト対象家事名'
+        type: string
+        default: '名前変更テスト'
   schedule:
-    - cron: '7 * * * *'
-    - cron: '22 * * * *'
-    - cron: '37 * * * *'
-    - cron: '52 * * * *'
+    - cron: '8 * * * *'
+    - cron: '23 * * * *'
+    - cron: '38 * * * *'
+    - cron: '53 * * * *'
 
 permissions:
   contents: read
@@ -32,6 +44,8 @@ jobs:
         env:
           ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           SCHEDULE: ${{ github.event.schedule }}
+          TEST_MODE: ${{ inputs.mode }}
+          TEST_TASK: ${{ inputs.task_name }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
@@ -46,6 +60,8 @@ jobs:
           JST = timezone(timedelta(hours=9))
           TEST = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
           TOKEN = os.environ['ACCESS_TOKEN']
+          CONNECTION_TEST = TEST and os.environ.get('TEST_MODE', 'connection') != 'today'
+          TEST_TASK = os.environ.get('TEST_TASK', '').strip() or '名前変更テスト'
 
           def request(url, payload=None, missing_ok=False):
               body = None if payload is None else json.dumps(payload).encode()
@@ -96,14 +112,20 @@ jobs:
                   due -= timedelta(days=1)
               return due if slot - due < timedelta(minutes=15) else None
 
-          def select_tasks(tasks, who, day, private, name_counts):
+          def select_tasks(tasks, uid, who, day, name_counts):
               today, overdue = [], []
               for t in tasks:
+                  if TEST and not CONNECTION_TEST and t.get('name') != TEST_TASK:
+                      continue
                   target = t.get('notify', '全員')
                   if target == '通知なし' or t.get('paused'):
                       continue
-                  if target != '全員' and (target != who or name_counts[who] != 1):
-                      continue
+                  if target != '全員':
+                      if isinstance(target, str) and target.startswith('uid:'):
+                          if target != 'uid:' + uid:
+                              continue
+                      elif target != who or name_counts[who] != 1:
+                          continue
                   try:
                       planned = date.fromisoformat(t.get('next', ''))
                   except (ValueError, TypeError):
@@ -141,6 +163,7 @@ jobs:
               slot = datetime.now(JST)
               if not TEST:
                   slot = scheduled_slot(slot, int(os.environ['SCHEDULE'].split()[0]))
+              print(f'Mode: {"manual" if TEST else "scheduled"}; check slot JST: {slot:%Y-%m-%d %H:%M}')
 
               profiles = docs('shared/members/profiles')
               names = Counter(p.get('name', '') for _, p in profiles)
@@ -153,26 +176,31 @@ jobs:
                   for token in tokens:
                       owners.setdefault(token, set()).add(uid)
                   users.append((uid, profile.get('name', ''), root, tokens))
-              shared = [] if TEST else [t for _, t in docs('shared/data/tasks')]
+              shared = [] if CONNECTION_TEST else [t for _, t in docs('shared/data/tasks')]
               sent = failed = 0
+              due_users = 0
               for uid, who, root, tokens in users:
                   if not tokens:
                       continue
-                  if TEST:
+                  if CONNECTION_TEST:
                       body = '自動通知の接続テストです。正常に届きました。'
                       tag = 'ouchi-test'
                   else:
                       settings = dict(docs(root+'settings')).get('main', {})
-                      due = due_at(slot, settings.get('morning', '08:00'))
+                      due = slot if TEST else due_at(slot, settings.get('morning', '08:00'))
                       if due is None:
                           continue
                       own = [t for _, t in docs(root+'tasks')]
-                      a, b = select_tasks(shared, who, due.date(), False, names)
-                      c, d = select_tasks(own, who, due.date(), True, names)
+                      a, b = select_tasks(shared, uid, who, due.date(), names)
+                      c, d = select_tasks(own, uid, who, due.date(), names)
                       body = summary(a+c, b+d)
                       tag = 'ouchi-' + due.date().isoformat()
                       if not body:
                           continue
+                      if TEST:
+                          body = '【通知先テスト】' + body
+                          tag = 'ouchi-manual-' + due.date().isoformat()
+                  due_users += 1
                   for token in tokens:
                       if len(owners[token]) != 1:
                           print('Skipped ambiguous device registration.')
@@ -183,7 +211,7 @@ jobs:
                       except RuntimeError as exc:
                           failed += 1
                           print(str(exc))
-              print(f'Notifications accepted: {sent}; failed: {failed}')
+              print(f'Users with notifications to send: {due_users}; notifications accepted: {sent}; failed: {failed}')
               if failed or (TEST and not sent):
                   raise SystemExit(1)
 
